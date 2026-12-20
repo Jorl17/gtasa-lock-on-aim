@@ -89,7 +89,9 @@ static struct {
     float ramp_seconds;   /* time of continuous pushing until the full speed */
     float start_share;    /* share of the speed at the start of a push */
     float on_body_share;  /* share of the speed while the aim is over the target's body */
-    float max_offset;     /* metres from the game's point: the edge of the range */
+    float edge_side;      /* the range around the game's point, in metres: to each side, */
+    float edge_up;        /* upwards, */
+    float edge_down;      /* and downwards; the range is an ellipse with these half-axes */
     float break_seconds;  /* pushing outward at the edge for this long drops the lock */
     int deadzone;         /* stick values from -deadzone to deadzone do nothing */
     int invert;           /* 1: pushing the stick down raises the aim, as with inverted looking */
@@ -178,15 +180,20 @@ static void update_offset(void *target) {
     g_aim.side += curve(x) * step;
     float push_up = g_settings.invert ? y : -y;
     g_aim.up += curve(push_up) * step;
-    float length = sqrtf(g_aim.side * g_aim.side + g_aim.up * g_aim.up);
-    if (length < g_settings.max_offset) {
+    float half_side = g_settings.edge_side, half_up = g_aim.up > 0.0f ? g_settings.edge_up : g_settings.edge_down;
+    float u = g_aim.side / half_side, v = g_aim.up / half_up;
+    float extent = sqrtf(u * u + v * v); /* 1 on the edge of the ellipse */
+    if (extent < 1.0f) {
         g_aim.at_edge = 0.0f;
         return;
     }
-    g_aim.side *= g_settings.max_offset / length;
-    g_aim.up *= g_settings.max_offset / length;
-    /* At the edge: count the time the stick pushes outward, and drop the lock after break_seconds. */
-    float outward = (x * g_aim.side + push_up * g_aim.up) / (g_settings.max_offset * sqrtf(x * x + push_up * push_up));
+    g_aim.side /= extent;
+    g_aim.up /= extent;
+    /* At the edge: count the time the stick pushes outward, along the normal of the ellipse, and drop the lock after
+     * break_seconds. */
+    float normal_side = u / half_side, normal_up = v / half_up;
+    float outward = (x * normal_side + push_up * normal_up) /
+                    (sqrtf(normal_side * normal_side + normal_up * normal_up) * sqrtf(x * x + push_up * push_up));
     g_aim.at_edge = outward > 0.5f ? g_aim.at_edge + seconds : 0.0f;
     if (g_aim.at_edge >= g_settings.break_seconds) {
         g_break_threshold = BREAK_NOW;
@@ -337,7 +344,9 @@ static void install(HINSTANCE self) {
     g_settings.ramp_seconds = ini_float(ini, "RampSeconds", "0.8", 0.01f);
     g_settings.start_share = fminf(1.0f, ini_float(ini, "StartShare", "0.3", 0.0f));
     g_settings.on_body_share = fminf(1.0f, ini_float(ini, "OnBodyShare", "0.75", 0.05f));
-    g_settings.max_offset = ini_float(ini, "MaxOffset", "2.0", 0.1f);
+    g_settings.edge_side = ini_float(ini, "EdgeSide", "0.45", 0.05f);
+    g_settings.edge_up = ini_float(ini, "EdgeUp", "0.8", 0.05f);
+    g_settings.edge_down = ini_float(ini, "EdgeDown", "1.0", 0.05f);
     g_settings.break_seconds = ini_float(ini, "BreakSeconds", "0.3", 0.0f);
     g_settings.deadzone = GetPrivateProfileIntA("LockOnAim", "Deadzone", 30, ini);
     g_settings.invert = GetPrivateProfileIntA("LockOnAim", "InvertUpDown", 0, ini);
@@ -377,8 +386,9 @@ static void install(HINSTANCE self) {
         redirect_call(FORCE_DEATH_CALL, (void *)force_death_hook) && redirect_call(MARKER_CALL, (void *)marker_hook)) {
         keep_crosshair_hook();
         log_line("On: the right stick moves the lock-on aim (up to %.2f m/s, lock drops after %.2f s pushing out at "
-                 "%.2f m, deadzone %d, %s).",
-                 g_settings.max_speed, g_settings.break_seconds, g_settings.max_offset, g_settings.deadzone,
+                 "%.2f m to the side, %.2f m up or %.2f m down, deadzone %d, %s).",
+                 g_settings.max_speed, g_settings.break_seconds, g_settings.edge_side, g_settings.edge_up,
+                 g_settings.edge_down, g_settings.deadzone,
                  g_settings.invert ? "up and down inverted" : "up and down not inverted");
     }
 }
