@@ -26,11 +26,15 @@
  * the aim has reached the edge of its range and the player keeps pushing outward, we lower it for one frame, and the
  * game drops the lock in its own way.
  *
- * When the game drops the lock, its free-aim camera starts out looking at where the lock-on camera looked, the
- * target's chest. So for a short time after it has switched to the free-aim camera (MODE_AIMWEAPON), we set that
- * camera's angles so it looks at the aim point the player had dragged to, and free aim continues from there. The
- * free-aim camera looks along (-cos a cos b, -cos a sin b, sin a), with a its vertical angle at +0xAC and b its
- * horizontal angle at +0xBC (CCam::Process_AimWeapon at 0x5232AF).
+ * The lock-on camera looks at the target's spine (CPed::GetBonePosition, called at 0x521EDC in
+ * CCam::Process_AimWeapon), and when the lock drops, the free-aim camera starts from the direction the lock-on camera
+ * had. Once the player has moved the aim, we give that call the aim point instead, so the camera follows the aim and
+ * free aim starts from the view the player has.
+ *
+ * The free-aim camera turns with the square of the right stick (CPad::AimWeaponLeftRight and AimWeaponUpDown, called
+ * at 0x5222DB and 0x5222FD in CCam::Process_AimWeapon), much faster than the aim moves while locked on. For a short
+ * time after the lock drops, we scale the stick values those calls return so that free aim starts near the speed the
+ * aim had and speeds up to its own.
  *
  * After the game draws its crosshairs (CHud::DrawCrossHairs, called at 0x58FBBF), we draw the free-aim crosshair of
  * the game, the four corners of the SITE_M16 sprite with a dot in the middle, at the aim point. */
@@ -43,12 +47,18 @@
 #include <string.h>
 
 #define GET_TRANSFORMED_BONE_POSITION 0x5E01C0 /* CPed::GetTransformedBonePosition(CVector *, int bone, bool), thiscall */
+#define GET_BONE_POSITION 0x5E4280             /* CPed::GetBonePosition(CVector *, int bone, bool), thiscall */
+#define CAMERA_TARGET_CALL 0x521EDC            /* in CCam::Process_AimWeapon, the point the lock-on camera looks at */
 #define MARKER_CALL 0x60EEC3                  /* in CPlayerPed::ProcessControl, once per frame while locked on */
 #define GUN_ARM_CALL 0x61EDEF                 /* in CTaskSimpleUseGun, the point the player's arm aims at */
 #define SHOT_CALL 0x73FE47                    /* in CWeapon::FireInstantHit, the point a player's shot goes to */
 #define COMPUTE_WILL_FORCE_DEATH 0x4AD610     /* CPedDamageResponseCalculator::ComputeWillForceDeath(ped, response) */
 #define FORCE_DEATH_CALL 0x4B324B             /* its call in CPedDamageResponseCalculator::ComputeWillKillPed */
 #define DRAW_CROSSHAIRS 0x58E020              /* CHud::DrawCrossHairs() */
+#define AIM_LEFT_RIGHT 0x541040               /* CPad::AimWeaponLeftRight(CPed *), thiscall, returns int16 */
+#define AIM_UP_DOWN 0x5410C0                  /* CPad::AimWeaponUpDown(CPed *), thiscall, returns int16 */
+#define AIM_LEFT_RIGHT_CALL 0x5222DB          /* their calls for the free-aim camera in CCam::Process_AimWeapon */
+#define AIM_UP_DOWN_CALL 0x5222FD
 #define CROSSHAIRS_CALL 0x58FBBF              /* its call in CHud::Draw */
 #define CALC_SCREEN_COORS 0x70CE30            /* CSprite::CalcScreenCoors(const RwV3d &, RwV3d *, float *, float *, bool, bool) */
 #define SPRITE2D_DRAW 0x728350                /* CSprite2d::Draw(const CRect &, const CRGBA &), thiscall */
@@ -68,32 +78,28 @@
 #define FREE_AIMING_BIT 0x08                  /* CPlayerData::m_bFreeAiming */
 #define STICK_BREAK_COMPARE_1 0x686965         /* fcomps [0x858628]: |AimWeaponLeftRight| against 100.0 */
 #define STICK_BREAK_COMPARE_2 0x686987         /* fcomps [0x858628]: |AimWeaponUpDown| against 100.0 */
-#define THE_CAMERA 0xB6F028                    /* TheCamera, a CPlaceable */
-#define ACTIVE_CAM_INDEX 0xB6F081              /* TheCamera.m_nActiveCam */
-#define CAMS 0xB6F19C                          /* TheCamera.m_aCams, CCam of 0x238 bytes */
-#define CAM_SIZE 0x238
-#define CAM_MODE 0xC                           /* CCam::m_nMode, uint16 */
-#define CAM_VERTICAL_ANGLE 0xAC                /* CCam::m_fVerticalAngle */
-#define CAM_HORIZONTAL_ANGLE 0xBC              /* CCam::m_fHorizontalAngle */
-#define MODE_AIMWEAPON 53
-#define HANDOFF_WAIT_MS 1000                   /* how long we wait for the free-aim camera after dropping the lock */
-#define HANDOFF_MS 150                         /* how long we point the free-aim camera at the aim point */
 #define NEVER_BREAK 1.0e9f
 #define BREAK_NOW -1.0f
 #define LOST_LOCK_MS 300                      /* a longer gap between marker frames means the lock ended */
 #define CROSSHAIR_LOST_MS 100                 /* we draw the crosshair only right after a marker frame */
 
 typedef void(__thiscall *GetTransformedBonePosition)(void *ped, float *offset_in_position_out, int bone, int update);
+typedef void(__thiscall *GetBonePosition)(void *ped, float *position_out, int bone, int update);
 typedef _Bool(__thiscall *ComputeWillForceDeath)(void *calculator, void *ped, void *response);
 typedef void(__cdecl *DrawCrossHairs)(void);
+typedef int16_t(__thiscall *AimWeaponAxis)(void *pad, void *ped);
 typedef _Bool(__cdecl *CalcScreenCoors)(const float *world, float *screen, float *w, float *h, _Bool far, _Bool near);
 typedef void(__thiscall *Sprite2dDraw)(void *sprite, const float *rect, const uint8_t *rgba);
 typedef void(__cdecl *DrawRect)(const float *rect, const uint8_t *rgba);
 typedef float(__thiscall *WeaponRadiusOnScreen)(void *player);
 
 static const GetTransformedBonePosition g_bone_position = (GetTransformedBonePosition)GET_TRANSFORMED_BONE_POSITION;
+static const GetBonePosition g_camera_target = (GetBonePosition)GET_BONE_POSITION;
 static const ComputeWillForceDeath g_will_force_death = (ComputeWillForceDeath)COMPUTE_WILL_FORCE_DEATH;
-static DrawCrossHairs g_draw_crosshairs = (DrawCrossHairs)DRAW_CROSSHAIRS; /* the game's, or another mod's in front */
+/* The functions the calls we take over went to: the game's, or another mod's that took the call before us. */
+static void *g_draw_crosshairs = (void *)DRAW_CROSSHAIRS;
+static void *g_aim_left_right = (void *)AIM_LEFT_RIGHT;
+static void *g_aim_up_down = (void *)AIM_UP_DOWN;
 static const CalcScreenCoors g_screen_coors = (CalcScreenCoors)CALC_SCREEN_COORS;
 static const Sprite2dDraw g_sprite_draw = (Sprite2dDraw)SPRITE2D_DRAW;
 static const DrawRect g_draw_rect = (DrawRect)DRAW_RECT;
@@ -112,6 +118,8 @@ static struct {
     int deadzone;         /* stick values from -deadzone to deadzone do nothing */
     int invert;           /* 1: pushing the stick down raises the aim, as with inverted looking */
     int crosshair;        /* 1: draw the free-aim crosshair at the aim point */
+    float free_start;     /* share of free-aim speed right after the lock drops */
+    float free_ramp;      /* seconds until free aim reaches its own speed */
 } g_settings;
 
 static struct {
@@ -127,13 +135,7 @@ static struct {
 /* The threshold the game compares the right stick with before it drops the lock. */
 static float g_break_threshold = NEVER_BREAK;
 static uint32_t g_break_ms;
-/* The aim point when we dropped the lock, for the free-aim camera to start from. */
-static struct {
-    int pending;
-    float point[3];
-    uint32_t break_ms; /* when we dropped the lock */
-    uint32_t aim_ms;   /* the first frame of the free-aim camera, or 0 */
-} g_handoff;
+static int g_free_aim_ramp; /* 1 from dropping the lock until free aim reaches its own speed */
 static int g_crosshair_drawn;
 static char g_log[MAX_PATH];
 
@@ -225,10 +227,7 @@ static void update_offset(void *target) {
     if (g_aim.at_edge >= g_settings.break_seconds) {
         g_break_threshold = BREAK_NOW;
         g_break_ms = now_ms();
-        memcpy(g_handoff.point, g_aim.point, sizeof g_handoff.point);
-        g_handoff.break_ms = now_ms();
-        g_handoff.aim_ms = 0;
-        g_handoff.pending = 1;
+        g_free_aim_ramp = 1;
     }
 }
 
@@ -247,28 +246,47 @@ static void add_offset(float *position) {
 
 static int redirect_call(uintptr_t site_address, void *hook);
 static void __cdecl crosshairs_hook(void);
+static int16_t __fastcall aim_left_right_hook(void *pad, void *unused, void *ped);
+static int16_t __fastcall aim_up_down_hook(void *pad, void *unused, void *ped);
 
-/* Another mod may point the crosshair call in CHud::Draw at its own function after we did. While the player is
- * locked on, we check the call, and if it no longer goes to us, we call that function from ours and point the call
- * at ours again. */
-static void keep_crosshair_hook(void) {
-    static int reported_not_a_call;
-    unsigned char *site = (unsigned char *)CROSSHAIRS_CALL;
-    if (site[0] != 0xE8) {
-        if (!reported_not_a_call) log_line("The crosshair call at 0x%X is not a call any more: no crosshair.", CROSSHAIRS_CALL);
-        reported_not_a_call = 1;
-        return;
+/* A call of the game that we take over. Another mod may point it at its own function, before or after we do. */
+typedef struct {
+    uintptr_t site;
+    uintptr_t game_function;
+    void *hook;
+    void **next; /* where we keep the function the call went to, which our hook calls */
+    const char *what;
+    int reported;
+} TakenCall;
+
+static TakenCall g_taken_calls[] = {
+    {CROSSHAIRS_CALL, DRAW_CROSSHAIRS, (void *)crosshairs_hook, &g_draw_crosshairs, "crosshair", 0},
+    {AIM_LEFT_RIGHT_CALL, AIM_LEFT_RIGHT, (void *)aim_left_right_hook, &g_aim_left_right, "free-aim stick left-right", 0},
+    {AIM_UP_DOWN_CALL, AIM_UP_DOWN, (void *)aim_up_down_hook, &g_aim_up_down, "free-aim stick up-down", 0},
+};
+
+/* If the call no longer goes to our hook, keep the function it goes to for our hook to call, and point the call at
+ * our hook again. We do this when we install and on every frame the player is locked on. */
+static void keep_taken_calls(void) {
+    for (size_t i = 0; i < sizeof g_taken_calls / sizeof g_taken_calls[0]; i++) {
+        TakenCall *call = &g_taken_calls[i];
+        unsigned char *site = (unsigned char *)call->site;
+        if (site[0] != 0xE8) {
+            if (!call->reported) log_line("The %s call at 0x%X is not a call any more: left alone.", call->what, (unsigned)call->site);
+            call->reported = 1;
+            continue;
+        }
+        uintptr_t current = (uintptr_t)(site + 5) + *(int32_t *)(site + 1);
+        if (current == (uintptr_t)call->hook) continue;
+        *call->next = (void *)current;
+        if (redirect_call(call->site, call->hook) && current != call->game_function)
+            log_line("Another mod changed the %s call to 0x%X: we call it from ours.", call->what, (unsigned)current);
     }
-    uintptr_t current = (uintptr_t)(site + 5) + *(int32_t *)(site + 1);
-    if (current == (uintptr_t)(void *)crosshairs_hook) return;
-    g_draw_crosshairs = (DrawCrossHairs)current;
-    if (redirect_call(CROSSHAIRS_CALL, (void *)crosshairs_hook) && current != DRAW_CROSSHAIRS)
-        log_line("Another mod changed the crosshair call to 0x%X: we call it and draw after it.", (unsigned)current);
 }
 
 static void __fastcall marker_hook(void *target, void *unused, float *position, int bone, int update) {
     (void)unused;
-    keep_crosshair_hook();
+    keep_taken_calls();
     update_offset(target);
     g_bone_position(target, position, bone, update);
     add_offset(position);
@@ -279,6 +297,13 @@ static void __fastcall aim_point_hook(void *target, void *unused, float *positio
     (void)unused;
     g_bone_position(target, position, bone, update);
     if (target == g_aim.target && locked_on(LOST_LOCK_MS)) memcpy(position, g_aim.point, sizeof g_aim.point);
+}
+
+static void __fastcall camera_target_hook(void *target, void *unused, float *position, int bone, int update) {
+    (void)unused;
+    g_camera_target(target, position, bone, update);
+    if (target == g_aim.target && locked_on(LOST_LOCK_MS) && (g_aim.side != 0.0f || g_aim.up != 0.0f))
+        memcpy(position, g_aim.point, sizeof g_aim.point);
 }
 
 static _Bool __fastcall force_death_hook(void *calculator, void *unused, void *ped, void *response) {
@@ -323,34 +348,33 @@ static void draw_crosshair(uint8_t *player, float x, float y) {
     g_draw_rect(centre, white);
 }
 
-/* Point the free-aim camera at the aim point the player had when we dropped the lock. The camera has already been
- * processed for this frame, so the angles we write are where it starts from in the next frame. */
-static void hand_off_to_free_aim(void) {
-    if (!g_handoff.pending) return;
-    uint32_t now = now_ms();
-    uint8_t *cam = (uint8_t *)CAMS + *(uint8_t *)ACTIVE_CAM_INDEX * CAM_SIZE;
-    if (*(uint16_t *)(cam + CAM_MODE) != MODE_AIMWEAPON) {
-        if (now - g_handoff.break_ms > HANDOFF_WAIT_MS) g_handoff.pending = 0;
-        return;
+/* Scale for the free-aim stick: the camera turns with the square of the stick, so we scale the stick by the square
+ * root of the share of the speed we want. */
+static float free_aim_stick_scale(void) {
+    if (!g_free_aim_ramp) return 1.0f;
+    float t = (now_ms() - g_break_ms) / 1000.0f;
+    if (t >= g_settings.free_ramp) {
+        g_free_aim_ramp = 0;
+        return 1.0f;
     }
-    if (!g_handoff.aim_ms) g_handoff.aim_ms = now;
-    if (now - g_handoff.aim_ms > HANDOFF_MS) {
-        g_handoff.pending = 0;
-        return;
-    }
-    const float *from = entity_position((const uint8_t *)THE_CAMERA);
-    float dx = g_handoff.point[0] - from[0], dy = g_handoff.point[1] - from[1], dz = g_handoff.point[2] - from[2];
-    float length = sqrtf(dx * dx + dy * dy + dz * dz);
-    if (length < 0.1f) return;
-    *(float *)(cam + CAM_VERTICAL_ANGLE) = asinf(dz / length);
-    *(float *)(cam + CAM_HORIZONTAL_ANGLE) = atan2f(-dy, -dx);
+    float share = g_settings.free_start + (1.0f - g_settings.free_start) * t / g_settings.free_ramp;
+    return sqrtf(share);
+}
+
+static int16_t __fastcall aim_left_right_hook(void *pad, void *unused, void *ped) {
+    (void)unused;
+    return (int16_t)(((AimWeaponAxis)g_aim_left_right)(pad, ped) * free_aim_stick_scale());
+}
+
+static int16_t __fastcall aim_up_down_hook(void *pad, void *unused, void *ped) {
+    (void)unused;
+    return (int16_t)(((AimWeaponAxis)g_aim_up_down)(pad, ped) * free_aim_stick_scale());
 }
 
 static void __cdecl crosshairs_hook(void) {
-    g_draw_crosshairs();
+    ((DrawCrossHairs)g_draw_crosshairs)();
     /* The game dropped the lock in the frame after we lowered the threshold. */
     if (g_break_threshold == BREAK_NOW && now_ms() != g_break_ms) g_break_threshold = NEVER_BREAK;
-    hand_off_to_free_aim();
     uint8_t *player = *(uint8_t **)PLAYER_PED;
     if (!g_settings.crosshair || !player || !locked_on(CROSSHAIR_LOST_MS) || !has_free_aim_crosshair(player)) return;
     float screen[3], w, h;
@@ -406,6 +430,8 @@ static void install(HINSTANCE self) {
     g_settings.deadzone = GetPrivateProfileIntA("LockOnAim", "Deadzone", 30, ini);
     g_settings.invert = GetPrivateProfileIntA("LockOnAim", "InvertUpDown", 0, ini);
     g_settings.crosshair = GetPrivateProfileIntA("LockOnAim", "Crosshair", 1, ini);
+    g_settings.free_start = fminf(1.0f, ini_float(ini, "FreeAimStartShare", "0.15", 0.0f));
+    g_settings.free_ramp = ini_float(ini, "FreeAimRampSeconds", "0.5", 0.0f);
 
     /* Check every call before changing any, so we never move the marker without the shots. */
     const struct {
@@ -413,6 +439,7 @@ static void install(HINSTANCE self) {
     } calls_we_change[] = {
         {MARKER_CALL, GET_TRANSFORMED_BONE_POSITION}, {GUN_ARM_CALL, GET_TRANSFORMED_BONE_POSITION},
         {SHOT_CALL, GET_TRANSFORMED_BONE_POSITION},   {FORCE_DEATH_CALL, COMPUTE_WILL_FORCE_DEATH},
+        {CAMERA_TARGET_CALL, GET_BONE_POSITION},
     };
     for (size_t i = 0; i < sizeof calls_we_change / sizeof calls_we_change[0]; i++) {
         if (!calls(calls_we_change[i].site, calls_we_change[i].function)) {
@@ -438,8 +465,9 @@ static void install(HINSTANCE self) {
         VirtualProtect((void *)(compares[i] + 2), 4, old, &old);
     }
     if (redirect_call(SHOT_CALL, (void *)aim_point_hook) && redirect_call(GUN_ARM_CALL, (void *)aim_point_hook) &&
-        redirect_call(FORCE_DEATH_CALL, (void *)force_death_hook) && redirect_call(MARKER_CALL, (void *)marker_hook)) {
-        keep_crosshair_hook();
+        redirect_call(FORCE_DEATH_CALL, (void *)force_death_hook) &&
+        redirect_call(CAMERA_TARGET_CALL, (void *)camera_target_hook) && redirect_call(MARKER_CALL, (void *)marker_hook)) {
+        keep_taken_calls();
         log_line("On: the right stick moves the lock-on aim (up to %.2f m/s, lock drops after %.2f s pushing out at "
                  "%.2f m to the side, %.2f m up or %.2f m down, deadzone %d, %s).",
                  g_settings.max_speed, g_settings.break_seconds, g_settings.edge_side, g_settings.edge_up,
