@@ -28,8 +28,9 @@
  *
  * The lock-on camera looks at the target's spine (CPed::GetBonePosition, called at 0x521EDC in
  * CCam::Process_AimWeapon), and when the lock drops, the free-aim camera starts from the direction the lock-on camera
- * had. Once the player has moved the aim, we give that call the aim point instead, so the camera follows the aim and
- * free aim starts from the view the player has.
+ * had. We move the camera's point with the aim and shift it smoothly from the spine to the aim point as the aim moves
+ * out, so the camera follows the aim without a jump when the stick is first touched, and free aim starts from the
+ * view the player has.
  *
  * The free-aim camera turns with the square of the right stick (CPad::AimWeaponLeftRight and AimWeaponUpDown, called
  * at 0x5222DB and 0x5222FD in CCam::Process_AimWeapon), much faster than the aim moves while locked on. For a short
@@ -78,6 +79,7 @@
 #define FREE_AIMING_BIT 0x08                  /* CPlayerData::m_bFreeAiming */
 #define STICK_BREAK_COMPARE_1 0x686965         /* fcomps [0x858628]: |AimWeaponLeftRight| against 100.0 */
 #define STICK_BREAK_COMPARE_2 0x686987         /* fcomps [0x858628]: |AimWeaponUpDown| against 100.0 */
+#define CAMERA_SHIFT_EXTENT 0.8f              /* the lock-on camera reaches the aim point at this extent */
 #define NEVER_BREAK 1.0e9f
 #define BREAK_NOW -1.0f
 #define LOST_LOCK_MS 300                      /* a longer gap between marker frames means the lock ended */
@@ -130,6 +132,7 @@ static struct {
     float up;         /* metres above the game's point */
     float at_edge;    /* seconds of pushing outward at the edge of the range */
     float point[3];   /* the aim point of the last marker frame */
+    float base[3];    /* the game's point on the target in that frame, without our offset */
 } g_aim;
 
 /* The threshold the game compares the right stick with before it drops the lock. */
@@ -182,6 +185,13 @@ static int over_body(const uint8_t *target, const float *point) {
     return dx * dx + dy * dy < 0.45f * 0.45f && dz > -1.1f && dz < 0.95f;
 }
 
+/* How far the aim is towards the edge of its range: 0 at the game's point, 1 on the edge. */
+static float extent(void) {
+    float half_up = g_aim.up > 0.0f ? g_settings.edge_up : g_settings.edge_down;
+    float u = g_aim.side / g_settings.edge_side, v = g_aim.up / half_up;
+    return sqrtf(u * u + v * v);
+}
+
 /* Move the offset with the right stick, once per frame while locked on to `target`. */
 static void update_offset(void *target) {
     if (target != g_aim.target || now_ms() - g_aim.last_ms > LOST_LOCK_MS) {
@@ -205,18 +215,17 @@ static void update_offset(void *target) {
     g_aim.side += curve(x) * step;
     float push_up = g_settings.invert ? y : -y;
     g_aim.up += curve(push_up) * step;
-    float half_side = g_settings.edge_side, half_up = g_aim.up > 0.0f ? g_settings.edge_up : g_settings.edge_down;
-    float u = g_aim.side / half_side, v = g_aim.up / half_up;
-    float extent = sqrtf(u * u + v * v); /* 1 on the edge of the ellipse */
-    if (extent < 1.0f) {
+    float out = extent();
+    if (out < 1.0f) {
         g_aim.at_edge = 0.0f;
         return;
     }
-    g_aim.side /= extent;
-    g_aim.up /= extent;
+    g_aim.side /= out;
+    g_aim.up /= out;
+    float half_side = g_settings.edge_side, half_up = g_aim.up > 0.0f ? g_settings.edge_up : g_settings.edge_down;
     /* At the edge: count the time the stick pushes outward, along the normal of the ellipse, and drop the lock after
      * break_seconds. */
-    float normal_side = u / half_side, normal_up = v / half_up;
+    float normal_side = g_aim.side / (half_side * half_side), normal_up = g_aim.up / (half_up * half_up);
     float outward = (x * normal_side + push_up * normal_up) /
                     (sqrtf(normal_side * normal_side + normal_up * normal_up) * sqrtf(x * x + push_up * push_up));
     if (outward <= 0.5f) {
@@ -289,6 +298,7 @@ static void __fastcall marker_hook(void *target, void *unused, float *position, 
     keep_taken_calls();
     update_offset(target);
     g_bone_position(target, position, bone, update);
+    memcpy(g_aim.base, position, sizeof g_aim.base);
     add_offset(position);
     memcpy(g_aim.point, position, sizeof g_aim.point);
 }
@@ -299,11 +309,18 @@ static void __fastcall aim_point_hook(void *target, void *unused, float *positio
     if (target == g_aim.target && locked_on(LOST_LOCK_MS)) memcpy(position, g_aim.point, sizeof g_aim.point);
 }
 
+/* The lock-on camera looks at the target's spine, and the game's aim point is higher, on the chest or the head. We
+ * move the camera's point by our offset, and shift it from the spine towards the game's point as the aim moves out,
+ * smoothly, so that it is on the aim point when the aim reaches the edge and the lock may drop. At zero offset the
+ * camera looks where the game has it look, so touching the stick does not make it jump. */
 static void __fastcall camera_target_hook(void *target, void *unused, float *position, int bone, int update) {
     (void)unused;
     g_camera_target(target, position, bone, update);
-    if (target == g_aim.target && locked_on(LOST_LOCK_MS) && (g_aim.side != 0.0f || g_aim.up != 0.0f))
-        memcpy(position, g_aim.point, sizeof g_aim.point);
+    if (target != g_aim.target || !locked_on(LOST_LOCK_MS)) return;
+    float t = fminf(1.0f, extent() / CAMERA_SHIFT_EXTENT);
+    float shift = t * t * (3.0f - 2.0f * t);
+    for (int i = 0; i < 3; i++)
+        position[i] += shift * (g_aim.base[i] - position[i]) + (g_aim.point[i] - g_aim.base[i]);
 }
 
 static _Bool __fastcall force_death_hook(void *calculator, void *unused, void *ped, void *response) {
