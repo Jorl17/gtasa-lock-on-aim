@@ -20,6 +20,12 @@
  * function runs.
  * We leave the flag alone everywhere else, because the game's targeting and controls read it.
  *
+ * The game drops the lock and starts free aim as soon as the right stick is pushed past 100 of 128 in any direction
+ * (two comparisons with the constant 100.0 at 0x686965 and 0x686987 in CTaskSimplePlayerOnFoot::ProcessPlayerWeapon).
+ * We point those comparisons at a value of our own. Normally it is so high that the stick never drops the lock. When
+ * the aim has reached the edge of its range and the player keeps pushing outward, we lower it for one frame, and the
+ * game drops the lock in its own way.
+ *
  * After the game draws its crosshairs (CHud::DrawCrossHairs, called at 0x58FBBF), we draw the free-aim crosshair of
  * the game, the four corners of the SITE_M16 sprite with a dot in the middle, at the aim point. */
 
@@ -54,20 +60,24 @@
 #define PED_ACTIVE_WEAPON_SLOT 0x718          /* CPed::m_nActiveWeaponSlot */
 #define PLAYER_FLAGS 0x34                     /* CPlayerData flags */
 #define FREE_AIMING_BIT 0x08                  /* CPlayerData::m_bFreeAiming */
+#define STICK_BREAK_COMPARE_1 0x686965         /* fcomps [0x858628]: |AimWeaponLeftRight| against 100.0 */
+#define STICK_BREAK_COMPARE_2 0x686987         /* fcomps [0x858628]: |AimWeaponUpDown| against 100.0 */
+#define NEVER_BREAK 1.0e9f
+#define BREAK_NOW -1.0f
 #define LOST_LOCK_MS 300                      /* a longer gap between marker frames means the lock ended */
 #define CROSSHAIR_LOST_MS 100                 /* we draw the crosshair only right after a marker frame */
 
 typedef void(__thiscall *GetTransformedBonePosition)(void *ped, float *offset_in_position_out, int bone, int update);
-typedef int(__thiscall *ComputeWillForceDeath)(void *calculator, void *ped, void *response);
+typedef _Bool(__thiscall *ComputeWillForceDeath)(void *calculator, void *ped, void *response);
 typedef void(__cdecl *DrawCrossHairs)(void);
-typedef int(__cdecl *CalcScreenCoors)(const float *world, float *screen, float *w, float *h, int far, int near);
+typedef _Bool(__cdecl *CalcScreenCoors)(const float *world, float *screen, float *w, float *h, _Bool far, _Bool near);
 typedef void(__thiscall *Sprite2dDraw)(void *sprite, const float *rect, const uint8_t *rgba);
 typedef void(__cdecl *DrawRect)(const float *rect, const uint8_t *rgba);
 typedef float(__thiscall *WeaponRadiusOnScreen)(void *player);
 
 static const GetTransformedBonePosition g_bone_position = (GetTransformedBonePosition)GET_TRANSFORMED_BONE_POSITION;
 static const ComputeWillForceDeath g_will_force_death = (ComputeWillForceDeath)COMPUTE_WILL_FORCE_DEATH;
-static const DrawCrossHairs g_draw_crosshairs = (DrawCrossHairs)DRAW_CROSSHAIRS;
+static DrawCrossHairs g_draw_crosshairs = (DrawCrossHairs)DRAW_CROSSHAIRS; /* the game's, or another mod's in front */
 static const CalcScreenCoors g_screen_coors = (CalcScreenCoors)CALC_SCREEN_COORS;
 static const Sprite2dDraw g_sprite_draw = (Sprite2dDraw)SPRITE2D_DRAW;
 static const DrawRect g_draw_rect = (DrawRect)DRAW_RECT;
@@ -79,7 +89,8 @@ static struct {
     float ramp_seconds;   /* time of continuous pushing until the full speed */
     float start_share;    /* share of the speed at the start of a push */
     float on_body_share;  /* share of the speed while the aim is over the target's body */
-    float max_offset;     /* metres from the game's point */
+    float max_offset;     /* metres from the game's point: the edge of the range */
+    float break_seconds;  /* pushing outward at the edge for this long drops the lock */
     int deadzone;         /* stick values from -deadzone to deadzone do nothing */
     int invert;           /* 1: pushing the stick down raises the aim, as with inverted looking */
     int crosshair;        /* 1: draw the free-aim crosshair at the aim point */
@@ -91,9 +102,14 @@ static struct {
     float held;       /* seconds the stick has been pushed without a pause */
     float side;       /* metres to the right of the game's point, seen from the player */
     float up;         /* metres above the game's point */
+    float at_edge;    /* seconds of pushing outward at the edge of the range */
     float point[3];   /* the aim point of the last marker frame */
 } g_aim;
 
+/* The threshold the game compares the right stick with before it drops the lock. */
+static float g_break_threshold = NEVER_BREAK;
+static uint32_t g_break_ms;
+static int g_crosshair_drawn;
 static char g_log[MAX_PATH];
 
 static void log_line(const char *format, ...) {
@@ -143,7 +159,7 @@ static int over_body(const uint8_t *target, const float *point) {
 static void update_offset(void *target) {
     if (target != g_aim.target || now_ms() - g_aim.last_ms > LOST_LOCK_MS) {
         g_aim.target = target;
-        g_aim.side = g_aim.up = g_aim.held = 0.0f;
+        g_aim.side = g_aim.up = g_aim.held = g_aim.at_edge = 0.0f;
     }
     g_aim.last_ms = now_ms();
 
@@ -151,7 +167,7 @@ static void update_offset(void *target) {
     float y = stick_axis(*(int16_t *)PAD0_RIGHT_STICK_Y);
     float seconds = *(float *)TIME_STEP / 50.0f;
     if (x == 0.0f && y == 0.0f) {
-        g_aim.held = 0.0f;
+        g_aim.held = g_aim.at_edge = 0.0f;
         return;
     }
     g_aim.held += seconds;
@@ -160,11 +176,21 @@ static void update_offset(void *target) {
     float share = over_body(target, g_aim.point) ? g_settings.on_body_share : 1.0f;
     float step = g_settings.max_speed * ramp * share * seconds;
     g_aim.side += curve(x) * step;
-    g_aim.up += curve(g_settings.invert ? y : -y) * step;
+    float push_up = g_settings.invert ? y : -y;
+    g_aim.up += curve(push_up) * step;
     float length = sqrtf(g_aim.side * g_aim.side + g_aim.up * g_aim.up);
-    if (length > g_settings.max_offset) {
-        g_aim.side *= g_settings.max_offset / length;
-        g_aim.up *= g_settings.max_offset / length;
+    if (length < g_settings.max_offset) {
+        g_aim.at_edge = 0.0f;
+        return;
+    }
+    g_aim.side *= g_settings.max_offset / length;
+    g_aim.up *= g_settings.max_offset / length;
+    /* At the edge: count the time the stick pushes outward, and drop the lock after break_seconds. */
+    float outward = (x * g_aim.side + push_up * g_aim.up) / (g_settings.max_offset * sqrtf(x * x + push_up * push_up));
+    g_aim.at_edge = outward > 0.5f ? g_aim.at_edge + seconds : 0.0f;
+    if (g_aim.at_edge >= g_settings.break_seconds) {
+        g_break_threshold = BREAK_NOW;
+        g_break_ms = now_ms();
     }
 }
 
@@ -181,8 +207,30 @@ static void add_offset(float *position) {
     position[2] += g_aim.up;
 }
 
+static int redirect_call(uintptr_t site_address, void *hook);
+static void __cdecl crosshairs_hook(void);
+
+/* Another mod may point the crosshair call in CHud::Draw at its own function after we did. While the player is
+ * locked on, we check the call, and if it no longer goes to us, we call that function from ours and point the call
+ * at ours again. */
+static void keep_crosshair_hook(void) {
+    static int reported_not_a_call;
+    unsigned char *site = (unsigned char *)CROSSHAIRS_CALL;
+    if (site[0] != 0xE8) {
+        if (!reported_not_a_call) log_line("The crosshair call at 0x%X is not a call any more: no crosshair.", CROSSHAIRS_CALL);
+        reported_not_a_call = 1;
+        return;
+    }
+    uintptr_t current = (uintptr_t)(site + 5) + *(int32_t *)(site + 1);
+    if (current == (uintptr_t)(void *)crosshairs_hook) return;
+    g_draw_crosshairs = (DrawCrossHairs)current;
+    if (redirect_call(CROSSHAIRS_CALL, (void *)crosshairs_hook) && current != DRAW_CROSSHAIRS)
+        log_line("Another mod changed the crosshair call to 0x%X: we call it and draw after it.", (unsigned)current);
+}
+
 static void __fastcall marker_hook(void *target, void *unused, float *position, int bone, int update) {
     (void)unused;
+    keep_crosshair_hook();
     update_offset(target);
     g_bone_position(target, position, bone, update);
     add_offset(position);
@@ -195,7 +243,7 @@ static void __fastcall aim_point_hook(void *target, void *unused, float *positio
     if (target == g_aim.target && locked_on(LOST_LOCK_MS)) memcpy(position, g_aim.point, sizeof g_aim.point);
 }
 
-static int __fastcall force_death_hook(void *calculator, void *unused, void *ped, void *response) {
+static _Bool __fastcall force_death_hook(void *calculator, void *unused, void *ped, void *response) {
     (void)unused;
     uint8_t *player = *(uint8_t **)PLAYER_PED;
     uint8_t *player_data = player ? *(uint8_t **)(player + PED_PLAYER_DATA) : NULL;
@@ -204,7 +252,7 @@ static int __fastcall force_death_hook(void *calculator, void *unused, void *ped
         return g_will_force_death(calculator, ped, response);
     uint8_t flags = player_data[PLAYER_FLAGS];
     player_data[PLAYER_FLAGS] = flags | FREE_AIMING_BIT;
-    int result = g_will_force_death(calculator, ped, response);
+    _Bool result = g_will_force_death(calculator, ped, response);
     player_data[PLAYER_FLAGS] = (player_data[PLAYER_FLAGS] & ~FREE_AIMING_BIT) | (flags & FREE_AIMING_BIT);
     return result;
 }
@@ -239,11 +287,17 @@ static void draw_crosshair(uint8_t *player, float x, float y) {
 
 static void __cdecl crosshairs_hook(void) {
     g_draw_crosshairs();
+    /* The game dropped the lock in the frame after we lowered the threshold. */
+    if (g_break_threshold == BREAK_NOW && now_ms() != g_break_ms) g_break_threshold = NEVER_BREAK;
     uint8_t *player = *(uint8_t **)PLAYER_PED;
     if (!g_settings.crosshair || !player || !locked_on(CROSSHAIR_LOST_MS) || !has_free_aim_crosshair(player)) return;
     float screen[3], w, h;
     if (!g_screen_coors(g_aim.point, screen, &w, &h, 1, 1)) return;
     draw_crosshair(player, screen[0], screen[1]);
+    if (!g_crosshair_drawn) {
+        g_crosshair_drawn = 1;
+        log_line("Drew the free-aim crosshair at the lock-on aim for the first time.");
+    }
 }
 
 /* Whether the call at `site_address` goes to `function`. */
@@ -278,12 +332,13 @@ static void install(HINSTANCE self) {
     snprintf(g_log, sizeof g_log, "%sAppRecipes.LockOnAim.log", path);
     snprintf(ini, sizeof ini, "%sAppRecipes.LockOnAim.ini", path);
     if (!GetPrivateProfileIntA("LockOnAim", "Enabled", 1, ini)) return;
-    g_settings.max_speed = ini_float(ini, "MaxSpeed", "1.0", 0.05f);
+    g_settings.max_speed = ini_float(ini, "MaxSpeed", "1.5", 0.05f);
     g_settings.exponent = ini_float(ini, "ResponseExponent", "2.0", 1.0f);
     g_settings.ramp_seconds = ini_float(ini, "RampSeconds", "0.8", 0.01f);
     g_settings.start_share = fminf(1.0f, ini_float(ini, "StartShare", "0.3", 0.0f));
     g_settings.on_body_share = fminf(1.0f, ini_float(ini, "OnBodyShare", "0.4", 0.05f));
-    g_settings.max_offset = ini_float(ini, "MaxOffset", "1.5", 0.1f);
+    g_settings.max_offset = ini_float(ini, "MaxOffset", "2.0", 0.1f);
+    g_settings.break_seconds = ini_float(ini, "BreakSeconds", "0.3", 0.0f);
     g_settings.deadzone = GetPrivateProfileIntA("LockOnAim", "Deadzone", 30, ini);
     g_settings.invert = GetPrivateProfileIntA("LockOnAim", "InvertUpDown", 0, ini);
     g_settings.crosshair = GetPrivateProfileIntA("LockOnAim", "Crosshair", 1, ini);
@@ -294,7 +349,6 @@ static void install(HINSTANCE self) {
     } calls_we_change[] = {
         {MARKER_CALL, GET_TRANSFORMED_BONE_POSITION}, {GUN_ARM_CALL, GET_TRANSFORMED_BONE_POSITION},
         {SHOT_CALL, GET_TRANSFORMED_BONE_POSITION},   {FORCE_DEATH_CALL, COMPUTE_WILL_FORCE_DEATH},
-        {CROSSHAIRS_CALL, DRAW_CROSSHAIRS},
     };
     for (size_t i = 0; i < sizeof calls_we_change / sizeof calls_we_change[0]; i++) {
         if (!calls(calls_we_change[i].site, calls_we_change[i].function)) {
@@ -303,11 +357,28 @@ static void install(HINSTANCE self) {
             return;
         }
     }
+    const uintptr_t compares[] = {STICK_BREAK_COMPARE_1, STICK_BREAK_COMPARE_2};
+    const unsigned char compare_bytes[6] = {0xD8, 0x1D, 0x28, 0x86, 0x85, 0x00}; /* fcomps dword [0x858628] */
+    for (int i = 0; i < 2; i++) {
+        if (memcmp((const void *)compares[i], compare_bytes, sizeof compare_bytes) != 0) {
+            log_line("The stick comparison at 0x%X is not the GTA SA 1.0 US code we know, or another mod changed it: off.",
+                     (unsigned)compares[i]);
+            return;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        float *threshold = &g_break_threshold;
+        DWORD old;
+        if (!VirtualProtect((void *)(compares[i] + 2), 4, PAGE_EXECUTE_READWRITE, &old)) return;
+        memcpy((void *)(compares[i] + 2), &threshold, 4);
+        VirtualProtect((void *)(compares[i] + 2), 4, old, &old);
+    }
     if (redirect_call(SHOT_CALL, (void *)aim_point_hook) && redirect_call(GUN_ARM_CALL, (void *)aim_point_hook) &&
-        redirect_call(FORCE_DEATH_CALL, (void *)force_death_hook) &&
-        redirect_call(CROSSHAIRS_CALL, (void *)crosshairs_hook) && redirect_call(MARKER_CALL, (void *)marker_hook)) {
-        log_line("On: the right stick moves the lock-on aim (up to %.2f m/s, %.2f m at most, deadzone %d, %s).",
-                 g_settings.max_speed, g_settings.max_offset, g_settings.deadzone,
+        redirect_call(FORCE_DEATH_CALL, (void *)force_death_hook) && redirect_call(MARKER_CALL, (void *)marker_hook)) {
+        keep_crosshair_hook();
+        log_line("On: the right stick moves the lock-on aim (up to %.2f m/s, lock drops after %.2f s pushing out at "
+                 "%.2f m, deadzone %d, %s).",
+                 g_settings.max_speed, g_settings.break_seconds, g_settings.max_offset, g_settings.deadzone,
                  g_settings.invert ? "up and down inverted" : "up and down not inverted");
     }
 }
