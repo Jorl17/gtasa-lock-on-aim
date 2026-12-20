@@ -69,7 +69,7 @@
 #define SCREEN_HEIGHT_PIXELS 0xC17048         /* RsGlobal.maximumHeight */
 #define PLAYER_PED 0xB7CD98                   /* CWorld::Players[0].m_pPed */
 #define PAD0_RIGHT_STICK_X 0xB7345C           /* CPad::Pads[0].NewState.RightStickX, -128 (left) to 127 (right) */
-#define PAD0_RIGHT_STICK_Y 0xB7345E           /* CPad::Pads[0].NewState.RightStickY, -128 (up) to 127 (down) */
+#define PAD0 0xB73458                         /* CPad::Pads[0] */
 #define TIME_STEP 0xB7CB5C                    /* CTimer::ms_fTimeStep, 1.0 = 1/50 s */
 #define GAME_TIME_MS 0xB7CB84                 /* CTimer::m_snTimeInMilliseconds */
 #define PED_PLAYER_DATA 0x480                 /* CPed::m_pPlayerData */
@@ -118,7 +118,6 @@ static struct {
     float edge_down;      /* and downwards; the range is an ellipse with these half-axes */
     float break_seconds;  /* pushing outward at the edge for this long drops the lock */
     int deadzone;         /* stick values from -deadzone to deadzone do nothing */
-    int invert;           /* 1: pushing the stick down raises the aim, as with inverted looking */
     int crosshair;        /* 1: draw the free-aim crosshair at the aim point */
     float free_start;     /* share of free-aim speed right after the lock drops */
     float free_ramp;      /* seconds until free aim reaches its own speed */
@@ -201,9 +200,12 @@ static void update_offset(void *target) {
     g_aim.last_ms = now_ms();
 
     float x = stick_axis(*(int16_t *)PAD0_RIGHT_STICK_X);
-    float y = stick_axis(*(int16_t *)PAD0_RIGHT_STICK_Y);
+    /* Up and down as the free-aim camera reads them, which turns up for positive values (CCam::Process_AimWeapon adds
+     * them to its vertical angle). GInput's InvertLook and the DualSense add-on's "Aim not inverted" are in them, so the
+     * lock-on aim moves the same way as free aim. */
+    float push_up = stick_axis(((AimWeaponAxis)AIM_UP_DOWN)((void *)PAD0, *(void **)PLAYER_PED));
     float seconds = *(float *)TIME_STEP / 50.0f;
-    if (x == 0.0f && y == 0.0f) {
+    if (x == 0.0f && push_up == 0.0f) {
         g_aim.held = g_aim.at_edge = 0.0f;
         return;
     }
@@ -213,7 +215,6 @@ static void update_offset(void *target) {
     float share = over_body(target, g_aim.point) ? g_settings.on_body_share : 1.0f;
     float step = g_settings.max_speed * ramp * share * seconds;
     g_aim.side += curve(x) * step;
-    float push_up = g_settings.invert ? y : -y;
     g_aim.up += curve(push_up) * step;
     float out = extent();
     if (out < 1.0f) {
@@ -445,7 +446,6 @@ static void install(HINSTANCE self) {
     g_settings.edge_down = ini_float(ini, "EdgeDown", "1.0", 0.05f);
     g_settings.break_seconds = ini_float(ini, "BreakSeconds", "0.0", 0.0f);
     g_settings.deadzone = GetPrivateProfileIntA("LockOnAim", "Deadzone", 30, ini);
-    g_settings.invert = GetPrivateProfileIntA("LockOnAim", "InvertUpDown", 0, ini);
     g_settings.crosshair = GetPrivateProfileIntA("LockOnAim", "Crosshair", 1, ini);
     g_settings.free_start = fminf(1.0f, ini_float(ini, "FreeAimStartShare", "0.15", 0.0f));
     g_settings.free_ramp = ini_float(ini, "FreeAimRampSeconds", "0.5", 0.0f);
@@ -486,10 +486,9 @@ static void install(HINSTANCE self) {
         redirect_call(CAMERA_TARGET_CALL, (void *)camera_target_hook) && redirect_call(MARKER_CALL, (void *)marker_hook)) {
         keep_taken_calls();
         log_line("On: the right stick moves the lock-on aim (up to %.2f m/s, lock drops after %.2f s pushing out at "
-                 "%.2f m to the side, %.2f m up or %.2f m down, deadzone %d, %s).",
+                 "%.2f m to the side, %.2f m up or %.2f m down, deadzone %d).",
                  g_settings.max_speed, g_settings.break_seconds, g_settings.edge_side, g_settings.edge_up,
-                 g_settings.edge_down, g_settings.deadzone,
-                 g_settings.invert ? "up and down inverted" : "up and down not inverted");
+                 g_settings.edge_down, g_settings.deadzone);
     }
 }
 
