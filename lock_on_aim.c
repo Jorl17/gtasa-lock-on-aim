@@ -26,6 +26,12 @@
  * the aim has reached the edge of its range and the player keeps pushing outward, we lower it for one frame, and the
  * game drops the lock in its own way.
  *
+ * When the game drops the lock, its free-aim camera starts out looking at where the lock-on camera looked, the
+ * target's chest. So for a short time after it has switched to the free-aim camera (MODE_AIMWEAPON), we set that
+ * camera's angles so it looks at the aim point the player had dragged to, and free aim continues from there. The
+ * free-aim camera looks along (-cos a cos b, -cos a sin b, sin a), with a its vertical angle at +0xAC and b its
+ * horizontal angle at +0xBC (CCam::Process_AimWeapon at 0x5232AF).
+ *
  * After the game draws its crosshairs (CHud::DrawCrossHairs, called at 0x58FBBF), we draw the free-aim crosshair of
  * the game, the four corners of the SITE_M16 sprite with a dot in the middle, at the aim point. */
 
@@ -62,6 +68,16 @@
 #define FREE_AIMING_BIT 0x08                  /* CPlayerData::m_bFreeAiming */
 #define STICK_BREAK_COMPARE_1 0x686965         /* fcomps [0x858628]: |AimWeaponLeftRight| against 100.0 */
 #define STICK_BREAK_COMPARE_2 0x686987         /* fcomps [0x858628]: |AimWeaponUpDown| against 100.0 */
+#define THE_CAMERA 0xB6F028                    /* TheCamera, a CPlaceable */
+#define ACTIVE_CAM_INDEX 0xB6F081              /* TheCamera.m_nActiveCam */
+#define CAMS 0xB6F19C                          /* TheCamera.m_aCams, CCam of 0x238 bytes */
+#define CAM_SIZE 0x238
+#define CAM_MODE 0xC                           /* CCam::m_nMode, uint16 */
+#define CAM_VERTICAL_ANGLE 0xAC                /* CCam::m_fVerticalAngle */
+#define CAM_HORIZONTAL_ANGLE 0xBC              /* CCam::m_fHorizontalAngle */
+#define MODE_AIMWEAPON 53
+#define HANDOFF_WAIT_MS 1000                   /* how long we wait for the free-aim camera after dropping the lock */
+#define HANDOFF_MS 150                         /* how long we point the free-aim camera at the aim point */
 #define NEVER_BREAK 1.0e9f
 #define BREAK_NOW -1.0f
 #define LOST_LOCK_MS 300                      /* a longer gap between marker frames means the lock ended */
@@ -111,6 +127,13 @@ static struct {
 /* The threshold the game compares the right stick with before it drops the lock. */
 static float g_break_threshold = NEVER_BREAK;
 static uint32_t g_break_ms;
+/* The aim point when we dropped the lock, for the free-aim camera to start from. */
+static struct {
+    int pending;
+    float point[3];
+    uint32_t break_ms; /* when we dropped the lock */
+    uint32_t aim_ms;   /* the first frame of the free-aim camera, or 0 */
+} g_handoff;
 static int g_crosshair_drawn;
 static char g_log[MAX_PATH];
 
@@ -202,6 +225,10 @@ static void update_offset(void *target) {
     if (g_aim.at_edge >= g_settings.break_seconds) {
         g_break_threshold = BREAK_NOW;
         g_break_ms = now_ms();
+        memcpy(g_handoff.point, g_aim.point, sizeof g_handoff.point);
+        g_handoff.break_ms = now_ms();
+        g_handoff.aim_ms = 0;
+        g_handoff.pending = 1;
     }
 }
 
@@ -296,10 +323,34 @@ static void draw_crosshair(uint8_t *player, float x, float y) {
     g_draw_rect(centre, white);
 }
 
+/* Point the free-aim camera at the aim point the player had when we dropped the lock. The camera has already been
+ * processed for this frame, so the angles we write are where it starts from in the next frame. */
+static void hand_off_to_free_aim(void) {
+    if (!g_handoff.pending) return;
+    uint32_t now = now_ms();
+    uint8_t *cam = (uint8_t *)CAMS + *(uint8_t *)ACTIVE_CAM_INDEX * CAM_SIZE;
+    if (*(uint16_t *)(cam + CAM_MODE) != MODE_AIMWEAPON) {
+        if (now - g_handoff.break_ms > HANDOFF_WAIT_MS) g_handoff.pending = 0;
+        return;
+    }
+    if (!g_handoff.aim_ms) g_handoff.aim_ms = now;
+    if (now - g_handoff.aim_ms > HANDOFF_MS) {
+        g_handoff.pending = 0;
+        return;
+    }
+    const float *from = entity_position((const uint8_t *)THE_CAMERA);
+    float dx = g_handoff.point[0] - from[0], dy = g_handoff.point[1] - from[1], dz = g_handoff.point[2] - from[2];
+    float length = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (length < 0.1f) return;
+    *(float *)(cam + CAM_VERTICAL_ANGLE) = asinf(dz / length);
+    *(float *)(cam + CAM_HORIZONTAL_ANGLE) = atan2f(-dy, -dx);
+}
+
 static void __cdecl crosshairs_hook(void) {
     g_draw_crosshairs();
     /* The game dropped the lock in the frame after we lowered the threshold. */
     if (g_break_threshold == BREAK_NOW && now_ms() != g_break_ms) g_break_threshold = NEVER_BREAK;
+    hand_off_to_free_aim();
     uint8_t *player = *(uint8_t **)PLAYER_PED;
     if (!g_settings.crosshair || !player || !locked_on(CROSSHAIR_LOST_MS) || !has_free_aim_crosshair(player)) return;
     float screen[3], w, h;
