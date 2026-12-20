@@ -194,7 +194,11 @@ static void update_offset(void *target) {
     float normal_side = u / half_side, normal_up = v / half_up;
     float outward = (x * normal_side + push_up * normal_up) /
                     (sqrtf(normal_side * normal_side + normal_up * normal_up) * sqrtf(x * x + push_up * push_up));
-    g_aim.at_edge = outward > 0.5f ? g_aim.at_edge + seconds : 0.0f;
+    if (outward <= 0.5f) {
+        g_aim.at_edge = 0.0f;
+        return;
+    }
+    g_aim.at_edge += seconds;
     if (g_aim.at_edge >= g_settings.break_seconds) {
         g_break_threshold = BREAK_NOW;
         g_break_ms = now_ms();
@@ -341,13 +345,13 @@ static void install(HINSTANCE self) {
     if (!GetPrivateProfileIntA("LockOnAim", "Enabled", 1, ini)) return;
     g_settings.max_speed = ini_float(ini, "MaxSpeed", "1.5", 0.05f);
     g_settings.exponent = ini_float(ini, "ResponseExponent", "2.0", 1.0f);
-    g_settings.ramp_seconds = ini_float(ini, "RampSeconds", "0.8", 0.01f);
+    g_settings.ramp_seconds = ini_float(ini, "RampSeconds", "0.35", 0.01f);
     g_settings.start_share = fminf(1.0f, ini_float(ini, "StartShare", "0.3", 0.0f));
     g_settings.on_body_share = fminf(1.0f, ini_float(ini, "OnBodyShare", "0.75", 0.05f));
     g_settings.edge_side = ini_float(ini, "EdgeSide", "0.45", 0.05f);
     g_settings.edge_up = ini_float(ini, "EdgeUp", "0.8", 0.05f);
     g_settings.edge_down = ini_float(ini, "EdgeDown", "1.0", 0.05f);
-    g_settings.break_seconds = ini_float(ini, "BreakSeconds", "0.3", 0.0f);
+    g_settings.break_seconds = ini_float(ini, "BreakSeconds", "0.0", 0.0f);
     g_settings.deadzone = GetPrivateProfileIntA("LockOnAim", "Deadzone", 30, ini);
     g_settings.invert = GetPrivateProfileIntA("LockOnAim", "InvertUpDown", 0, ini);
     g_settings.crosshair = GetPrivateProfileIntA("LockOnAim", "Crosshair", 1, ini);
