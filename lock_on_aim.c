@@ -336,7 +336,7 @@ static void install(HINSTANCE self) {
     g_settings.exponent = ini_float(ini, "ResponseExponent", "2.0", 1.0f);
     g_settings.ramp_seconds = ini_float(ini, "RampSeconds", "0.8", 0.01f);
     g_settings.start_share = fminf(1.0f, ini_float(ini, "StartShare", "0.3", 0.0f));
-    g_settings.on_body_share = fminf(1.0f, ini_float(ini, "OnBodyShare", "0.4", 0.05f));
+    g_settings.on_body_share = fminf(1.0f, ini_float(ini, "OnBodyShare", "0.75", 0.05f));
     g_settings.max_offset = ini_float(ini, "MaxOffset", "2.0", 0.1f);
     g_settings.break_seconds = ini_float(ini, "BreakSeconds", "0.3", 0.0f);
     g_settings.deadzone = GetPrivateProfileIntA("LockOnAim", "Deadzone", 30, ini);
