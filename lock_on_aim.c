@@ -51,7 +51,7 @@
  * (0x686899), before both checks. */
 
 #include <windows.h>
-#include "../plugin-log/plugin_log.h"
+#include "plugin_log.h"
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
