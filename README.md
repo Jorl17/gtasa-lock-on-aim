@@ -7,9 +7,9 @@ An add-on for GTA San Andreas. It is part of [my custom GTA San Andreas mod set]
 ## What you need
 
 - GTA San Andreas **1.0 US** (`gta_sa.exe`). Other versions have other addresses, and Steam and Rockstar copies must be downgraded first.
-- [Mod Loader](https://github.com/thelink2012/modloader) and an ASI loader.
-- A controller that the game knows, for example through GInput.
-- Void Ultimate Aim System 1.0 works with it when `SwitchTargetsWithRightStick = 0`.
+- [Mod Loader](https://github.com/thelink2012/modloader) and an [ASI loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader).
+- A controller that the game knows, for example through [GInput](https://silentsblog.com/mods/gta-sa/#ginput).
+- [Void Ultimate Aim System](https://libertycity.net/files/gta-san-andreas/243919-void-ultimate-aim-system.html) 1.0 works with it when `SwitchTargetsWithRightStick = 0`.
 
 ## Install
 
