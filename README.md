@@ -1,90 +1,67 @@
 # Lock-On Aim
 
-While you are locked on to someone with a controller, the right stick moves the aim around the target, as in GTA V.
+When you play with a controller and are locked on to someone, you can move the aim around that person with the right stick, as in GTA V. So you can aim at the head or a leg without losing the lock. L1 and R1 still switch targets.
 
-An add-on for GTA San Andreas. It is part of [my custom GTA San Andreas mod set](https://github.com/Jorl17/gtasa-mods), the way in which I play the game. That repository lists all the parts.
+This is one part of [my custom GTA San Andreas mod set](https://github.com/Jorl17/gtasa-mods), the way in which I play the game.
 
 ## What you need
 
-- GTA San Andreas **1.0 US** (`gta_sa.exe`). Other versions have other addresses, and Steam and Rockstar copies must be downgraded first.
+- GTA San Andreas **1.0 US** (`gta_sa.exe`). If you have the Steam or the Rockstar version, downgrade it to 1.0 US first.
 - [Mod Loader](https://github.com/thelink2012/modloader) and an [ASI loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader).
-- A controller that the game knows, for example through [GInput](https://silentsblog.com/mods/gta-sa/#ginput).
-- [Void Ultimate Aim System](https://libertycity.net/files/gta-san-andreas/243919-void-ultimate-aim-system.html) 1.0 works with it when `SwitchTargetsWithRightStick = 0`.
+- A controller that works in the game, for example through [GInput](https://silentsblog.com/mods/gta-sa/#ginput).
+- Optional: [Void Ultimate Aim System](https://libertycity.net/files/gta-san-andreas/243919-void-ultimate-aim-system.html) 1.0. Set `SwitchTargetsWithRightStick = 0` in its settings, because it uses the same stick.
+- [llvm-mingw](https://github.com/mstorsjo/llvm-mingw), to build the add-on. There is no finished file to download yet.
 
 ## Install
 
 1. Install everything under "What you need".
-2. Build the add-on, see "Build". There are no ready builds here yet.
-3. Close the game and put the `.asi` file and the `.ini` file into a new folder in `modloader`, for example `modloader/Lock-On Aim/`.
-4. Start the game. The `.log` file next to the add-on says whether it works. To remove the add-on, delete the files again.
+2. Download this repository and build the add-on, see [Build and tests](#build-and-tests). You get the file `AppRecipes.LockOnAim.asi`.
+3. Close the game. Make a new folder in `modloader`, for example `modloader/Lock-On Aim`, and copy `AppRecipes.LockOnAim.asi` and `AppRecipes.LockOnAim.ini` into it.
+4. Start the game. Then open `AppRecipes.LockOnAim.log`, which is in the same folder. A line that starts with `1.1.2 on` means that the add-on works.
 
-I install my own setup with [App Recipes](https://github.com/Jorl17/app-recipes), my personal tool that puts a whole modded game together from a recipe. You do not need it for this add-on.
+To remove the add-on, delete that folder.
+
+I normally install my whole game with [App Recipes](https://github.com/Jorl17/app-recipes), my personal installer. You do not need it here.
+
+## Settings
+
+The settings are in `AppRecipes.LockOnAim.ini`, each with an explanation. The most important ones are:
+
+- `MaxSpeed`: how fast the aim moves, in metres per second.
+- `OnBodyShare`: how much slower it is while it is over the body of the target. 1 is not slower.
+- `EdgeSide`, `EdgeUp` and `EdgeDown`: how far the aim can go from the chest, in metres. When you keep pushing at this edge, free aim starts.
+- `Deadzone`: how far you have to move the stick before something happens, from 0 to 128.
+- `Crosshair`: 1 shows the crosshair at the aim point.
+- `FreeAimPick`: 1 lets you lock on with L1 and R1 from free aim.
+- `Enabled`: 0 turns the add-on off.
+
+With [Settings Menu](https://github.com/Jorl17/gtasa-settings-menu) you can change `MaxSpeed` and `Crosshair` while you play.
 
 ## How it works
 
-AppRecipes.LockOnAim.asi 1.1.2: while the player is locked on to a pedestrian with a controller in GTA San Andreas
-1.0 US, the right stick slowly moves the aim anywhere around the target, as with the assisted aiming of GTA V.
-The lock-on stays: L1 and R1 still switch targets, and the target marker with the target's health stays. The
-free-aim crosshair is drawn at the point the shots go to, and the shots count as free-aim shots.
+**The aim point.** While the player is locked on, the game chooses a point on the target in every frame: a bone and an offset, stored in `CPlayerData` (`m_nTargetBone` at `+0x70` and `m_vecTargetBoneOffset` at `+0x74`). It is the chest, or the head when the target is close. The target marker, the arm with the gun and the shot each read this point through `CPed::GetTransformedBonePosition`. We replace these three calls and add an offset that the right stick moves. The offset moves with the target and starts at zero for each new one.
 
-Each frame of CPlayerPed::ProcessControl, while the player is locked on to a pedestrian, the game chooses a point on
-the target: a bone and an offset along it, kept in CPlayerData (m_nTargetBone at +0x70 and m_vecTargetBoneOffset
-at +0x74). It is the chest, or the head when the target is close. Three places turn that bone and offset into a
-world position with CPed::GetTransformedBonePosition: the target marker (0x60EEC3 in CPlayerPed::ProcessControl),
-the arm that points the gun (0x61EDEF in CTaskSimpleUseGun) and the shot (0x73FE47 in CWeapon::FireInstantHit).
+**Headshots.** A bullet hits the body part at that point. But a headshot kills at once only in free aim, or when the lock-on itself chose the head. So we set the flag for free aim while `ComputeWillForceDeath` runs for damage that the player does while locked on. Everywhere else we leave the flag alone, because it also controls the targeting.
 
-We replace those three calls. At the marker we add an offset to the game's point, and the right stick moves that
-offset sideways and up and down: slowly while the aim is over the target's body, faster the further and the longer
-the stick is pushed. The gun arm and the shot use the same point. Because the offset is relative to the target,
-the aim moves along with a target that moves. The offset starts at zero for every new target.
+**Leaving the lock.** The original game drops the lock when the right stick is pushed further than 100 of 128. We let the two comparisons read a value of our own, which is normally so high that the lock stays. When the aim is at the edge of its range and you keep pushing outwards, we lower this value for one frame, and the game drops the lock in its usual way.
 
-A bullet hits whatever body part is at that point. The game kills a pedestrian at once with a headshot from the
-player only when the player was free-aiming or the lock-on chose the head (CPedDamageResponseCalculator::
-ComputeWillForceDeath), so for damage the player does while locked on we set the free-aiming flag while that
-function runs.
-We leave the flag alone everywhere else, because the game's targeting and controls read it.
+**Camera.** The camera looks at the spine of the target. We move that point with the aim, so there is no jump when you touch the stick or when free aim starts. Free aim is much faster than the aim while locked on, so we slow it down for a short time after the lock.
 
-The game drops the lock and starts free aim as soon as the right stick is pushed past 100 of 128 in any direction
-(two comparisons with the constant 100.0 at 0x686965 and 0x686987 in CTaskSimplePlayerOnFoot::ProcessPlayerWeapon).
-We point those comparisons at a value of our own. Normally it is so high that the stick never drops the lock. When
-the aim has reached the edge of its range and the player keeps pushing outward, we lower it for one frame, and the
-game drops the lock in its own way.
+**Crosshair.** After the game has drawn its crosshairs, we draw the one of free aim at the aim point.
 
-The lock-on camera looks at the target's spine (CPed::GetBonePosition, called at 0x521EDC in
-CCam::Process_AimWeapon), and when the lock drops, the free-aim camera starts from the direction the lock-on camera
-had. We move the camera's point with the aim and shift it smoothly from the spine to the aim point as the aim moves
-out, so the camera follows the aim without a jump when the stick is first touched, and free aim starts from the
-view the player has.
+**L1 and R1 in free aim.** They lock on to the nearest target to the left or right of the aim. When there is none on that side, they take the nearest on the other side. The game has code for this that is skipped when the player aims with the mouse. GInput makes this check, and the one that drops the lock, read a flag of its own that is also set while L2 is only half pressed. We let the first check read the mouse flag again. The second one reads a copy of GInput's flag, except after you locked on with L1 or R1. That lock stays until you release L2, the target is lost, or the stick drops the lock.
 
-The free-aim camera turns with the square of the right stick (CPad::AimWeaponLeftRight and AimWeaponUpDown, called
-at 0x5222DB and 0x5222FD in CCam::Process_AimWeapon), much faster than the aim moves while locked on. For a short
-time after the lock drops, we scale the stick values those calls return so that free aim starts near the speed the
-aim had and speeds up to its own.
+### Addresses in gta_sa.exe 1.0 US
 
-After the game draws its crosshairs (CHud::DrawCrossHairs, called at 0x58FBBF), we draw the free-aim crosshair of
-the game, the four corners of the SITE_M16 sprite with a dot in the middle, at the aim point.
+We read, call or change these addresses:
 
-In free aim, L1 locks on to the nearest target to the left of the aim and R1 to the nearest one to the right, or to
-the nearest one on the other side when there is none. The game has code for this in ProcessPlayerWeapon: it calls
-CPlayerPed::FindNextWeaponLockOnTarget without a current target (0x686CB9), and the search then starts from the
-direction of the camera. It skips that code when the player aims with the mouse. GInput points that check, and the
-one that drops the lock (0x6869AF), at a flag of its own, which is also set while L2 is not fully pressed. We point
-the first check back at the game's mouse flag. We point the second at a flag of ours, which is a copy of GInput's
-except after the player locked on with L1 or R1 from free aim: that lock stays until the player releases L2, the
-target is lost, or the right stick drops the lock. We update our flag where the game reads the aim button
-(0x686899), before both checks.
-
-## Addresses
-
-What we read, call or change in `gta_sa.exe` 1.0 US, with the names from the source:
-
-| Address | Name | |
+| Address | Name in the source | What it is |
 |---|---|---|
 | `0x4AD610` | `COMPUTE_WILL_FORCE_DEATH` | CPedDamageResponseCalculator::ComputeWillForceDeath(ped, response) |
 | `0x4B324B` | `FORCE_DEATH_CALL` | its call in CPedDamageResponseCalculator::ComputeWillKillPed |
 | `0x521EDC` | `CAMERA_TARGET_CALL` | in CCam::Process_AimWeapon, the point the lock-on camera looks at |
-| `0x5222DB` | `AIM_LEFT_RIGHT_CALL` | their calls for the free-aim camera in CCam::Process_AimWeapon |
-| `0x5222FD` | `AIM_UP_DOWN_CALL` |  |
+| `0x5222DB` | `AIM_LEFT_RIGHT_CALL` | in CCam::Process_AimWeapon: the call of AIM_LEFT_RIGHT for the free-aim camera |
+| `0x5222FD` | `AIM_UP_DOWN_CALL` | the same for up and down |
 | `0x540670` | `GET_TARGET` | CPad::GetTarget(), thiscall: the player holds the aim button |
 | `0x540850` | `SHIFT_TARGET_LEFT` | CPad::ShiftTargetLeftJustDown(), thiscall |
 | `0x540880` | `SHIFT_TARGET_RIGHT` | CPad::ShiftTargetRightJustDown(), thiscall |
@@ -116,16 +93,16 @@ What we read, call or change in `gta_sa.exe` 1.0 US, with the names from the sou
 | `0xB7CD98` | `PLAYER_PED` | CWorld::Players[0].m_pPed |
 | `0xC17048` | `SCREEN_HEIGHT_PIXELS` | RsGlobal.maximumHeight |
 
-## Settings
+## Build and tests
 
-`AppRecipes.LockOnAim.ini` has the settings, each with an explanation.
+Put the `bin` folder of llvm-mingw in `PATH` and run this in a shell such as Git Bash:
 
-## Build
+    sh build.sh
 
-`sh build.sh`, with the `bin` folder of [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) (i686) in `PATH`.
+The test runs the targeting code of your own `gta_sa.exe` together with our changes. It does not start the game:
 
-Tests: `test_lock_on_aim.c`. The comment at the top of each one says how to run it.
+    test_lock_on_aim.exe <gta_sa.exe>
 
 ## Licence
 
-GNU General Public License, version 3, see [LICENSE](LICENSE). GTA San Andreas belongs to Rockstar Games, and the other mods to their authors. This project has no connection to them.
+GNU General Public License, version 3, see [LICENSE](LICENSE). GTA San Andreas belongs to Rockstar Games, and the other mods belong to their authors. This project has no connection to them.
