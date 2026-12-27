@@ -49,7 +49,7 @@ With [Settings Menu](https://github.com/Jorl17/gtasa-settings-menu) you can chan
 
 **Crosshair.** After the game has drawn its crosshairs, we draw the one of free aim at the aim point.
 
-**L1 and R1 in free aim.** They lock on to the nearest target to the left or right of the aim. When there is none on that side, they take the nearest on the other side. The game has code for this that is skipped when the player aims with the mouse. GInput makes this check, and the one that drops the lock, read a flag of its own that is also set while L2 is only half pressed. We let the first check read the mouse flag again. The second one reads a copy of GInput's flag, except after you locked on with L1 or R1. That lock stays until you release L2, the target is lost, or the stick drops the lock.
+**L1 and R1 in free aim.** They lock on to the nearest target to the left or right of the aim. When there is none on that side, they take the nearest on the other side. The game has code for this that is skipped when the player aims with the mouse. [GInput](https://silentsblog.com/mods/gta-sa/#ginput) makes this check, and the one that drops the lock, read a flag of its own that is also set while L2 is only half pressed. We let the first check read the mouse flag again. The second one reads a copy of [GInput](https://silentsblog.com/mods/gta-sa/#ginput)'s flag, except after you locked on with L1 or R1. That lock stays until you release L2, the target is lost, or the stick drops the lock.
 
 ### Addresses in gta_sa.exe 1.0 US
 
@@ -95,7 +95,7 @@ We read, call or change these addresses:
 
 ## Build and tests
 
-Put the `bin` folder of llvm-mingw in `PATH` and run this in a shell such as Git Bash:
+Put the `bin` folder of [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) in `PATH` and run this in a shell such as [Git Bash](https://git-scm.com/downloads):
 
     sh build.sh
 
