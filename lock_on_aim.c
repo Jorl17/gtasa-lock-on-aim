@@ -1,4 +1,4 @@
-/* AppRecipes.LockOnAim.asi: while the player is locked on to a pedestrian with a controller in GTA San Andreas
+/* AppRecipes.LockOnAim.asi 1.1.2: while the player is locked on to a pedestrian with a controller in GTA San Andreas
  * 1.0 US, the right stick slowly moves the aim anywhere around the target, as with the assisted aiming of GTA V.
  * The lock-on stays: L1 and R1 still switch targets, and the target marker with the target's health stays. The
  * free-aim crosshair is drawn at the point the shots go to, and the shots count as free-aim shots.
@@ -38,9 +38,20 @@
  * aim had and speeds up to its own.
  *
  * After the game draws its crosshairs (CHud::DrawCrossHairs, called at 0x58FBBF), we draw the free-aim crosshair of
- * the game, the four corners of the SITE_M16 sprite with a dot in the middle, at the aim point. */
+ * the game, the four corners of the SITE_M16 sprite with a dot in the middle, at the aim point.
+ *
+ * In free aim, L1 locks on to the nearest target to the left of the aim and R1 to the nearest one to the right, or to
+ * the nearest one on the other side when there is none. The game has code for this in ProcessPlayerWeapon: it calls
+ * CPlayerPed::FindNextWeaponLockOnTarget without a current target (0x686CB9), and the search then starts from the
+ * direction of the camera. It skips that code when the player aims with the mouse. GInput points that check, and the
+ * one that drops the lock (0x6869AF), at a flag of its own, which is also set while L2 is not fully pressed. We point
+ * the first check back at the game's mouse flag. We point the second at a flag of ours, which is a copy of GInput's
+ * except after the player locked on with L1 or R1 from free aim: that lock stays until the player releases L2, the
+ * target is lost, or the right stick drops the lock. We update our flag where the game reads the aim button
+ * (0x686899), before both checks. */
 
 #include <windows.h>
+#include "../plugin-log/plugin_log.h"
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -79,6 +90,17 @@
 #define FREE_AIMING_BIT 0x08                  /* CPlayerData::m_bFreeAiming */
 #define STICK_BREAK_COMPARE_1 0x686965         /* fcomps [0x858628]: |AimWeaponLeftRight| against 100.0 */
 #define STICK_BREAK_COMPARE_2 0x686987         /* fcomps [0x858628]: |AimWeaponUpDown| against 100.0 */
+#define GET_TARGET 0x540670                    /* CPad::GetTarget(), thiscall: the player holds the aim button */
+#define GET_TARGET_CALL 0x686899               /* its call before the targeting code in ProcessPlayerWeapon */
+#define SHIFT_TARGET_LEFT 0x540850             /* CPad::ShiftTargetLeftJustDown(), thiscall */
+#define SHIFT_TARGET_RIGHT 0x540880            /* CPad::ShiftTargetRightJustDown(), thiscall */
+#define FIND_NEXT_TARGET 0x60E530              /* CPlayerPed::FindNextWeaponLockOnTarget(CEntity *, bool left), thiscall */
+#define FIND_FROM_FREE_AIM_CALL 0x686CB9       /* its call for free aim, without a current target */
+#define MOUSE_AIM 0xB6EC2E                     /* CCamera::m_bUseMouse3rdPerson */
+#define PICK_CHECK 0x686C64                    /* mov al, [MOUSE_AIM]: L1 and R1 do nothing in free aim when it is set */
+#define DROP_CHECK 0x6869AF                    /* cmp byte [MOUSE_AIM], 1: the lock drops when it is 1 */
+#define PED_TARGET 0x71C                       /* CPed::m_pTargetedObject */
+#define MAX_PRESS_LINES 200                    /* the most L1 and R1 presses we log in one session */
 #define CAMERA_SHIFT_EXTENT 0.8f              /* the lock-on camera reaches the aim point at this extent */
 #define NEVER_BREAK 1.0e9f
 #define BREAK_NOW -1.0f
@@ -94,6 +116,8 @@ typedef _Bool(__cdecl *CalcScreenCoors)(const float *world, float *screen, float
 typedef void(__thiscall *Sprite2dDraw)(void *sprite, const float *rect, const uint8_t *rgba);
 typedef void(__cdecl *DrawRect)(const float *rect, const uint8_t *rgba);
 typedef float(__thiscall *WeaponRadiusOnScreen)(void *player);
+typedef _Bool(__thiscall *PadButton)(void *pad);
+typedef _Bool(__thiscall *FindNextTarget)(void *player, void *target, int left);
 
 static const GetTransformedBonePosition g_bone_position = (GetTransformedBonePosition)GET_TRANSFORMED_BONE_POSITION;
 static const GetBonePosition g_camera_target = (GetBonePosition)GET_BONE_POSITION;
@@ -102,6 +126,8 @@ static const ComputeWillForceDeath g_will_force_death = (ComputeWillForceDeath)C
 static void *g_draw_crosshairs = (void *)DRAW_CROSSHAIRS;
 static void *g_aim_left_right = (void *)AIM_LEFT_RIGHT;
 static void *g_aim_up_down = (void *)AIM_UP_DOWN;
+static void *g_get_target = (void *)GET_TARGET;
+static void *g_find_from_free_aim = (void *)FIND_NEXT_TARGET;
 static const CalcScreenCoors g_screen_coors = (CalcScreenCoors)CALC_SCREEN_COORS;
 static const Sprite2dDraw g_sprite_draw = (Sprite2dDraw)SPRITE2D_DRAW;
 static const DrawRect g_draw_rect = (DrawRect)DRAW_RECT;
@@ -121,6 +147,7 @@ static struct {
     int crosshair;        /* 1: draw the free-aim crosshair at the aim point */
     float free_start;     /* share of free-aim speed right after the lock drops */
     float free_ramp;      /* seconds until free aim reaches its own speed */
+    int free_aim_pick;    /* 1: L1 and R1 lock on from free aim */
 } g_settings;
 
 static struct {
@@ -134,25 +161,28 @@ static struct {
     float base[3];    /* the game's point on the target in that frame, without our offset */
 } g_aim;
 
+/* What we know about L1 and R1 while the player aims. */
+static struct {
+    int held;                         /* the player locked on with L1 or R1 from free aim, and the lock has not ended */
+    int pressed;                      /* L1 or R1 was pressed in the last frame: 1 for L1, 2 for R1 */
+    void *target_before;              /* the target when it was pressed */
+    int lines;                        /* the presses we have logged */
+    const volatile uint8_t *mouse_or_half_press; /* the flag DROP_CHECK read before we took it over */
+} g_pick = {.mouse_or_half_press = (const volatile uint8_t *)MOUSE_AIM};
+static volatile uint8_t g_drop_lock; /* the flag DROP_CHECK reads */
+
 /* The threshold the game compares the right stick with before it drops the lock. */
 static float g_break_threshold = NEVER_BREAK;
 static uint32_t g_break_ms;
 static int g_free_aim_ramp; /* 1 from dropping the lock until free aim reaches its own speed */
 static int g_crosshair_drawn;
-static char g_log[MAX_PATH];
+static char g_log[MAX_PATH], g_ini[MAX_PATH];
 
 static void log_line(const char *format, ...) {
-    FILE *f = fopen(g_log, "a");
-    if (!f) return;
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     va_list args;
     va_start(args, format);
-    vfprintf(f, format, args);
+    plugin_log_v(g_log, format, args);
     va_end(args);
-    fputc('\n', f);
-    fclose(f);
 }
 
 static uint32_t now_ms(void) { return *(uint32_t *)GAME_TIME_MS; }
@@ -258,6 +288,8 @@ static int redirect_call(uintptr_t site_address, void *hook);
 static void __cdecl crosshairs_hook(void);
 static int16_t __fastcall aim_left_right_hook(void *pad, void *unused, void *ped);
 static int16_t __fastcall aim_up_down_hook(void *pad, void *unused, void *ped);
+static _Bool __fastcall get_target_hook(void *pad, void *unused);
+static _Bool __fastcall find_from_free_aim_hook(void *player, void *unused, void *target, int left);
 
 /* A call of the game that we take over. Another mod may point it at its own function, before or after we do. */
 typedef struct {
@@ -275,11 +307,17 @@ static TakenCall g_taken_calls[] = {
     {AIM_UP_DOWN_CALL, AIM_UP_DOWN, (void *)aim_up_down_hook, &g_aim_up_down, "free-aim stick up-down", 0},
 };
 
-/* If the call no longer goes to our hook, keep the function it goes to for our hook to call, and point the call at
+static TakenCall g_pick_calls[] = {
+    {GET_TARGET_CALL, GET_TARGET, (void *)get_target_hook, &g_get_target, "aim button", 0},
+    {FIND_FROM_FREE_AIM_CALL, FIND_NEXT_TARGET, (void *)find_from_free_aim_hook, &g_find_from_free_aim,
+     "free-aim target search", 0},
+};
+
+/* If a call no longer goes to our hook, keep the function it goes to for our hook to call, and point the call at
  * our hook again. We do this when we install and on every frame the player is locked on. */
-static void keep_taken_calls(void) {
-    for (size_t i = 0; i < sizeof g_taken_calls / sizeof g_taken_calls[0]; i++) {
-        TakenCall *call = &g_taken_calls[i];
+static void keep_calls(TakenCall *calls, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        TakenCall *call = &calls[i];
         unsigned char *site = (unsigned char *)call->site;
         if (site[0] != 0xE8) {
             if (!call->reported) log_line("The %s call at 0x%X is not a call any more: left alone.", call->what, (unsigned)call->site);
@@ -292,6 +330,83 @@ static void keep_taken_calls(void) {
         if (redirect_call(call->site, call->hook) && current != call->game_function)
             log_line("Another mod changed the %s call to 0x%X: we call it from ours.", call->what, (unsigned)current);
     }
+}
+
+static void keep_taken_calls(void) { keep_calls(g_taken_calls, sizeof g_taken_calls / sizeof g_taken_calls[0]); }
+
+/* Change the address in the instruction at `at`, whose opcode bytes are `opcode`. Returns the address it had, or 0
+ * when the instruction is another one. */
+static uintptr_t replace_operand(uintptr_t at, const char *opcode, uintptr_t address) {
+    size_t length = strlen(opcode);
+    void *operand = (void *)(at + length);
+    uint32_t before, after = (uint32_t)address;
+    if (memcmp((const void *)at, opcode, length) != 0) return 0;
+    memcpy(&before, operand, 4);
+    if (before == after) return before;
+    DWORD old;
+    if (!VirtualProtect(operand, 4, PAGE_EXECUTE_READWRITE, &old)) return 0;
+    memcpy(operand, &after, 4);
+    VirtualProtect(operand, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *)at, length + 4);
+    return before;
+}
+
+/* Point the two checks at the flags we want. GInput may change them before or after we load, so we do this every
+ * frame the player aims. */
+static int keep_pick_checks(void) {
+    uintptr_t before = replace_operand(DROP_CHECK, "\x80\x3D", (uintptr_t)&g_drop_lock);
+    if (!before) return 0;
+    if (before != (uintptr_t)&g_drop_lock) g_pick.mouse_or_half_press = (const volatile uint8_t *)before;
+    return replace_operand(PICK_CHECK, "\xA0", MOUSE_AIM) != 0;
+}
+
+static void log_press(const char *result) {
+    if (g_pick.lines >= MAX_PRESS_LINES) return;
+    g_pick.lines++;
+    uint8_t *player = *(uint8_t **)PLAYER_PED;
+    int slot = *(const int8_t *)(player + PED_ACTIVE_WEAPON_SLOT);
+    log_line("%s, L2 %s, weapon %d: %s.", g_pick.pressed == 1 ? "L1" : "R1",
+             *g_pick.mouse_or_half_press ? "part way" : "fully pressed",
+             *(const int32_t *)(player + PED_WEAPONS + slot * 0x1C), result);
+}
+
+/* Runs once per frame, before the targeting code: whether the player holds the aim button. */
+static _Bool __fastcall get_target_hook(void *pad, void *unused) {
+    (void)unused;
+    _Bool aiming = ((PadButton)g_get_target)(pad);
+    uint8_t *player = *(uint8_t **)PLAYER_PED;
+    if (pad != (void *)PAD0 || !player) return aiming;
+    void *target = *(void **)(player + PED_TARGET);
+    if (g_pick.pressed && aiming) {
+        if (target && target != g_pick.target_before) {
+            log_press(g_pick.target_before ? "switched to another target" : "locked on from free aim");
+        } else {
+            log_press(target ? "no other target on that side" : "no target in reach");
+        }
+    }
+    if (!aiming || !target) g_pick.held = 0;
+    g_pick.pressed = !aiming                                 ? 0
+                     : ((PadButton)SHIFT_TARGET_LEFT)(pad)  ? 1
+                     : ((PadButton)SHIFT_TARGET_RIGHT)(pad) ? 2
+                                                            : 0;
+    g_pick.target_before = target;
+    keep_pick_checks();
+    g_drop_lock = g_pick.held ? *(const volatile uint8_t *)MOUSE_AIM : *g_pick.mouse_or_half_press;
+    return aiming;
+}
+
+/* The game searches one side of the aim. With nobody there we search the other side, so that a press also locks on
+ * when the aim is just past the only target. */
+static _Bool __fastcall find_from_free_aim_hook(void *player, void *unused, void *target, int left) {
+    (void)unused;
+    FindNextTarget find = (FindNextTarget)g_find_from_free_aim;
+    left = left & 0xFF; /* the caller sets only the low byte */
+    _Bool found = find(player, target, left) || find(player, target, !left);
+    if (found) {
+        g_pick.held = 1;
+        g_aim.target = NULL; /* the aim starts at the game's point on the target */
+    }
+    return found;
 }
 
 static void __fastcall marker_hook(void *target, void *unused, float *position, int bone, int update) {
@@ -428,14 +543,19 @@ static float ini_float(const char *ini, const char *key, const char *fallback, f
     return v < minimum ? minimum : v;
 }
 
-static void install(HINSTANCE self) {
-    char path[MAX_PATH], ini[MAX_PATH];
-    DWORD n = GetModuleFileNameA(self, path, MAX_PATH);
-    while (n > 0 && path[n - 1] != '\\') n--;
-    path[n] = 0;
-    snprintf(g_log, sizeof g_log, "%sAppRecipes.LockOnAim.log", path);
-    snprintf(ini, sizeof ini, "%sAppRecipes.LockOnAim.ini", path);
-    if (!GetPrivateProfileIntA("LockOnAim", "Enabled", 1, ini)) return;
+static void install_free_aim_pick(void) {
+    if (!calls(GET_TARGET_CALL, GET_TARGET) || !calls(FIND_FROM_FREE_AIM_CALL, FIND_NEXT_TARGET) ||
+        memcmp((const void *)DROP_CHECK, "\x80\x3D", 2) != 0 || *(const uint8_t *)PICK_CHECK != 0xA0) {
+        log_line("The targeting code is not the GTA SA 1.0 US code we know, or another mod changed it: L1 and R1 do "
+                 "not lock on from free aim.");
+        return;
+    }
+    keep_calls(g_pick_calls, sizeof g_pick_calls / sizeof g_pick_calls[0]);
+    log_line("On: L1 and R1 lock on from free aim, with L2 pressed part way or fully.");
+}
+
+static void read_settings(void) {
+    const char *ini = g_ini;
     g_settings.max_speed = ini_float(ini, "MaxSpeed", "1.5", 0.05f);
     g_settings.exponent = ini_float(ini, "ResponseExponent", "2.0", 1.0f);
     g_settings.ramp_seconds = ini_float(ini, "RampSeconds", "0.35", 0.01f);
@@ -449,6 +569,24 @@ static void install(HINSTANCE self) {
     g_settings.crosshair = GetPrivateProfileIntA("LockOnAim", "Crosshair", 1, ini);
     g_settings.free_start = fminf(1.0f, ini_float(ini, "FreeAimStartShare", "0.15", 0.0f));
     g_settings.free_ramp = ini_float(ini, "FreeAimRampSeconds", "0.5", 0.0f);
+    g_settings.free_aim_pick = GetPrivateProfileIntA("LockOnAim", "FreeAimPick", 1, ini);
+
+}
+
+/* The App Recipes page in the SleekConfig menu calls this after it writes to our ini. */
+__declspec(dllexport) void AppRecipes_ReadSettings(void) {
+    read_settings();
+}
+
+static void install(HINSTANCE self) {
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(self, path, MAX_PATH);
+    while (n > 0 && path[n - 1] != '\\') n--;
+    path[n] = 0;
+    snprintf(g_log, sizeof g_log, "%sAppRecipes.LockOnAim.log", path);
+    snprintf(g_ini, sizeof g_ini, "%sAppRecipes.LockOnAim.ini", path);
+    if (!GetPrivateProfileIntA("LockOnAim", "Enabled", 1, g_ini)) return;
+    read_settings();
 
     /* Check every call before changing any, so we never move the marker without the shots. */
     const struct {
@@ -485,10 +623,11 @@ static void install(HINSTANCE self) {
         redirect_call(FORCE_DEATH_CALL, (void *)force_death_hook) &&
         redirect_call(CAMERA_TARGET_CALL, (void *)camera_target_hook) && redirect_call(MARKER_CALL, (void *)marker_hook)) {
         keep_taken_calls();
-        log_line("On: the right stick moves the lock-on aim (up to %.2f m/s, lock drops after %.2f s pushing out at "
+        log_line("1.1.2 on: the right stick moves the lock-on aim (up to %.2f m/s, lock drops after %.2f s pushing out at "
                  "%.2f m to the side, %.2f m up or %.2f m down, deadzone %d).",
                  g_settings.max_speed, g_settings.break_seconds, g_settings.edge_side, g_settings.edge_up,
                  g_settings.edge_down, g_settings.deadzone);
+        if (g_settings.free_aim_pick) install_free_aim_pick();
     }
 }
 
