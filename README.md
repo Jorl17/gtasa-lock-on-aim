@@ -43,13 +43,13 @@ With [Settings Menu](https://github.com/Jorl17/gtasa-settings-menu) you can chan
 
 **Headshots.** A bullet hits the body part at that point. But a headshot kills at once only in free aim, or when the lock-on itself chose the head. So we set the flag for free aim while `ComputeWillForceDeath` runs for damage that the player does while locked on. Everywhere else we leave the flag alone, because it also controls the targeting.
 
-**Leaving the lock.** The original game drops the lock when the right stick is pushed further than 100 of 128. We let the two comparisons read a value of our own, which is normally so high that the lock stays. When the aim is at the edge of its range and you keep pushing outwards, we lower this value for one frame, and the game drops the lock in its usual way.
+**Leaving the lock.** The original game drops the lock when the right stick is pushed further than 100 of 128. We let the two comparisons read a value of our own, which is normally so high that the lock stays. When the aim is at the edge of its range and you keep pushing outwards, we lower this value for one frame, and the lock ends as in the original game.
 
 **Camera.** The camera looks at the spine of the target. We move that point with the aim, so there is no jump when you touch the stick or when free aim starts. Free aim is much faster than the aim while locked on, so we slow it down for a short time after the lock.
 
 **Crosshair.** After the game has drawn its crosshairs, we draw the one of free aim at the aim point.
 
-**L1 and R1 in free aim.** They lock on to the nearest target to the left or right of the aim. When there is none on that side, they take the nearest on the other side. The game has code for this that is skipped when the player aims with the mouse. [GInput](https://silentsblog.com/mods/gta-sa/#ginput) makes this check, and the one that drops the lock, read a flag of its own that is also set while L2 is only half pressed. We let the first check read the mouse flag again. The second one reads a copy of [GInput](https://silentsblog.com/mods/gta-sa/#ginput)'s flag, except after you locked on with L1 or R1. That lock stays until you release L2, the target is lost, or the stick drops the lock.
+**L1 and R1 in free aim.** They lock on to the nearest target to the left or right of the aim. When there is none on that side, they take the nearest on the other side. There is code for this in the game, but it is skipped when the player aims with the mouse. [GInput](https://silentsblog.com/mods/gta-sa/#ginput) makes this check, and the one that drops the lock, read a flag of its own that is also set while L2 is only half pressed. We let the first check read the mouse flag again. The second one reads a copy of [GInput](https://silentsblog.com/mods/gta-sa/#ginput)'s flag, except after you locked on with L1 or R1. That lock stays until you release L2, the target is lost, or the stick drops the lock.
 
 ### Addresses in gta_sa.exe 1.0 US
 
@@ -74,7 +74,7 @@ We read, call or change these addresses:
 | `0x609CD0` | `WEAPON_RADIUS_ON_SCREEN` | CPlayerPed::GetWeaponRadiusOnScreen(), thiscall |
 | `0x60E530` | `FIND_NEXT_TARGET` | CPlayerPed::FindNextWeaponLockOnTarget(CEntity *, bool left), thiscall |
 | `0x60EEC3` | `MARKER_CALL` | in CPlayerPed::ProcessControl, once per frame while locked on |
-| `0x61EDEF` | `GUN_ARM_CALL` | in CTaskSimpleUseGun, the point the player's arm aims at |
+| `0x61EDEF` | `GUN_ARM_CALL` | in CTaskSimpleUseGun, the point at which the arm of the player is aimed |
 | `0x686899` | `GET_TARGET_CALL` | its call before the targeting code in ProcessPlayerWeapon |
 | `0x686965` | `STICK_BREAK_COMPARE_1` | fcomps [0x858628]: \|AimWeaponLeftRight\| against 100.0 |
 | `0x686987` | `STICK_BREAK_COMPARE_2` | fcomps [0x858628]: \|AimWeaponUpDown\| against 100.0 |
@@ -84,7 +84,7 @@ We read, call or change these addresses:
 | `0x70CE30` | `CALC_SCREEN_COORS` | CSprite::CalcScreenCoors(const RwV3d &, RwV3d *, float *, float *, bool, bool) |
 | `0x727B60` | `DRAW_RECT` | CSprite2d::DrawRect(const CRect &, const CRGBA &) |
 | `0x728350` | `SPRITE2D_DRAW` | CSprite2d::Draw(const CRect &, const CRGBA &), thiscall |
-| `0x73FE47` | `SHOT_CALL` | in CWeapon::FireInstantHit, the point a player's shot goes to |
+| `0x73FE47` | `SHOT_CALL` | in CWeapon::FireInstantHit, the point where a shot of the player goes |
 | `0xB6EC2E` | `MOUSE_AIM` | CCamera::m_bUseMouse3rdPerson |
 | `0xB73458` | `PAD0` | CPad::Pads[0] |
 | `0xB7345C` | `PAD0_RIGHT_STICK_X` | CPad::Pads[0].NewState.RightStickX, -128 (left) to 127 (right) |
